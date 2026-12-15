@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Prompt enhancer",
-    "description": "Adds a one-click prompt-enhance button to the composer tool row beside the model selector: it rewrites the draft prompt into a clearer, more complete, directly executable version, keeps the original intent and language, and returns only the enhanced prompt."
+    "description": "Adds a one-click prompt-enhance button to the composer tool row beside the model selector: it rewrites the draft prompt into a clearer, more complete, directly executable version, keeps the original intent and language, and returns only the enhanced prompt. Optionally sends recent conversation turns as context so the rewrite follows what you already said, and the revert control is withdrawn as soon as you edit the enhanced text."
   },
   "action.enhance": "Enhance prompt",
   "action.enhancing": "Enhancing prompt…",
@@ -29,5 +29,12 @@
   "settings.modelLabel": "Enhancement model",
   "settings.modelDefault": "Use the agent's current model",
   "settings.modelHint": "The model prompt enhancement runs on. Independent of the agent's own model selection.",
-  "settings.modelUnavailable": "Model list unavailable"
+  "settings.modelUnavailable": "Model list unavailable",
+  "settings.contextLabel": "Conversation context",
+  "settings.contextOff": "Off",
+  "settings.contextTurns": "Last N turns of the conversation",
+  "settings.contextUserOnly": "User messages only",
+  "settings.contextHint": "When this is on, the text of the recent conversation in this session is sent to the enhancement model together with your draft, so the rewrite can follow what you already said. Turn it off and only the draft is sent.",
+  "settings.contextCountLabel": "How many turns to read",
+  "settings.contextCountHint": "Counts back from the latest turn (1–20). In the user-only mode it counts just your own messages."
 }

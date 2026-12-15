@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "提示词增强",
-    "description": "在输入框工具栏、模型选择器旁加入一个提示词增强按钮：把正在编辑的草稿改写成更清晰、更完整、可直接执行的提示词，保留原意与原语言，并且只输出增强后的提示词本身。"
+    "description": "在输入框工具栏、模型选择器旁加入一个提示词增强按钮：把正在编辑的草稿改写成更清晰、更完整、可直接执行的提示词，保留原意与原语言，并且只输出增强后的提示词本身。可选择把最近的对话内容作为上下文一起发送，让改写接上你前面说过的话；增强后的文本一旦被你手动改动，撤回就立即失效。"
   },
   "action.enhance": "增强提示词",
   "action.enhancing": "正在增强提示词…",
@@ -29,5 +29,12 @@
   "settings.modelLabel": "优化模型",
   "settings.modelDefault": "跟随智能体当前模型",
   "settings.modelHint": "提示词优化所使用的模型，与智能体自身的模型选择互不影响。",
-  "settings.modelUnavailable": "模型列表不可用"
+  "settings.modelUnavailable": "模型列表不可用",
+  "settings.contextLabel": "对话上下文",
+  "settings.contextOff": "关闭",
+  "settings.contextTurns": "最近 N 轮对话",
+  "settings.contextUserOnly": "只读取我自己的消息",
+  "settings.contextHint": "开启后，会把当前会话里最近的对话内容连同输入框里的草稿一起发送给优化模型，让改写能接上你前面说过的话。关闭后只发送草稿。",
+  "settings.contextCountLabel": "读取轮数",
+  "settings.contextCountHint": "从最新一轮往回数，读取多少轮对话（1–20）。只读取我自己的消息时，只数你自己发出的消息。"
 }

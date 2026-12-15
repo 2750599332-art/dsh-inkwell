@@ -74,6 +74,15 @@ window.__ModuleLoader__.load({
         'settings.modelHint':
           "The model prompt enhancement runs on. Independent of the agent's own model selection.",
         'settings.modelUnavailable': 'Model list unavailable',
+        'settings.contextLabel': 'Conversation context',
+        'settings.contextOff': 'Off',
+        'settings.contextTurns': 'Last N turns of the conversation',
+        'settings.contextUserOnly': 'User messages only',
+        'settings.contextHint':
+          'When this is on, the text of the recent conversation in this session is sent to the enhancement model together with your draft, so the rewrite can follow what you already said. Turn it off and only the draft is sent.',
+        'settings.contextCountLabel': 'How many turns to read',
+        'settings.contextCountHint':
+          'Counts back from the latest turn (1–20). In the user-only mode it counts just your own messages.',
         'settings.save': 'Save',
         'settings.saving': 'Saving…',
         'settings.saved': 'Saved',
@@ -105,6 +114,15 @@ window.__ModuleLoader__.load({
         'settings.modelDefault': '跟随智能体当前模型',
         'settings.modelHint': '提示词优化所使用的模型，与智能体自身的模型选择互不影响。',
         'settings.modelUnavailable': '模型列表不可用',
+        'settings.contextLabel': '对话上下文',
+        'settings.contextOff': '关闭',
+        'settings.contextTurns': '最近 N 轮对话',
+        'settings.contextUserOnly': '只读取我自己的消息',
+        'settings.contextHint':
+          '开启后，会把当前会话里最近的对话内容连同输入框里的草稿一起发送给优化模型，让改写能接上你前面说过的话。关闭后只发送草稿。',
+        'settings.contextCountLabel': '读取轮数',
+        'settings.contextCountHint':
+          '从最新一轮往回数，读取多少轮对话（1–20）。只读取我自己的消息时，只数你自己发出的消息。',
         'settings.save': '保存',
         'settings.saving': '保存中…',
         'settings.saved': '已保存',
@@ -437,6 +455,28 @@ window.__ModuleLoader__.load({
       return '';
     }
 
+    /** Cancel a timer held in a ref, tolerating an already-cleared one. */
+    function clearTimer(ref) {
+      try {
+        if (ref.current !== null) clearTimeout(ref.current);
+        ref.current = null;
+      } catch (_ignored) {}
+    }
+
+    /**
+     * The placeholder code points the composer strips out of any text it is
+     * handed (`REFERENCE_PLACEHOLDER_RE` in dsh-client-ui-conversation): the
+     * chip range and the object-replacement character. Read back from the
+     * composer, a prompt that contained one of these is shorter than what the
+     * enhancement returned, which must NOT be mistaken for a user edit.
+     */
+    const COMPOSER_PLACEHOLDER_RE = /[\uE100-\uE11D\uFFFC]/gu;
+
+    /** What the composer will actually hold after being handed `text`. */
+    function composerReadback(text) {
+      return typeof text === 'string' ? text.replace(COMPOSER_PLACEHOLDER_RE, '') : '';
+    }
+
     /**
      * WRITE: replace the whole draft, using the first callable writer.
      * `setDraft` is the verified member; it lands the caret at the end, which
@@ -468,6 +508,23 @@ window.__ModuleLoader__.load({
         }
       }
       return null;
+    }
+
+    /**
+     * GET one JSON endpoint. Returns the parsed object, or null for any
+     * failure — a transport error, a non-2xx answer, or a body that is not a
+     * JSON object. Callers then decide what a missing answer means for them,
+     * which is why this reports nothing rather than throwing.
+     */
+    async function readJson(url) {
+      try {
+        const response = await fetch(url, { method: 'GET' });
+        const body = await response.json().catch(() => null);
+        return response.ok === true && body !== null && typeof body === 'object' ? body : null;
+      } catch (error) {
+        warn('read failed: ' + url, error);
+        return null;
+      }
     }
 
     /** Resolve the current active locale tag for the request body. */
@@ -616,9 +673,27 @@ window.__ModuleLoader__.load({
        * not re-render: the revert arrow stayed on screen while pressing it did
        * nothing. One value, two views, one writer — that is what makes paint and
        * behaviour share a single source of truth.
+       *
+       * `revertBaselineRef` is the text the enhancement actually WROTE into the
+       * composer. Undo is only valid while the composer still holds exactly
+       * that text: any manual edit (add, delete or change a character) makes
+       * the arrow stale — see the effect below that clears it.
        */
       const [pendingRevert, setPendingRevert] = React.useState(null);
       const pendingRevertRef = React.useRef(null);
+      /**
+       * The text the enhancement actually WROTE into the composer, and the
+       * matching painted state. Undo is valid only while the composer still
+       * holds exactly this text: any manual edit (add, delete or change one
+       * character) makes the snapshot stale immediately.
+       */
+      const [revertBaseline, setRevertBaseline] = React.useState(null);
+      const revertBaselineRef = React.useRef(null);
+      /** True once the composer has been observed holding the baseline text. */
+      const revertBaselineSeenRef = React.useRef(false);
+      /** The newest draft, readable from callbacks that must not close over it. */
+      const draftRef = React.useRef('');
+      draftRef.current = draft;
       const morphTimerRef = React.useRef(null);
       const abortRef = React.useRef(null);
       const timerRef = React.useRef(null);
@@ -671,13 +746,23 @@ window.__ModuleLoader__.load({
        * The ONLY two places the snapshot changes. Both update the ref and the
        * state together on purpose: a clear that misses the state re-render is
        * exactly the "arrow is still showing but the revert is gone" bug.
+       *
+       * `baseline` is the text the enhancement actually wrote into the
+       * composer. It is kept for the whole lifetime of the pending snapshot so
+       * the render below can compare the live draft against it.
        */
-      const armSnapshot = React.useCallback((value) => {
+      const armSnapshot = React.useCallback((value, baseline) => {
         pendingRevertRef.current = value;
+        revertBaselineRef.current = typeof baseline === 'string' ? baseline : null;
+        revertBaselineSeenRef.current = false;
+        setRevertBaseline(typeof baseline === 'string' ? baseline : null);
         setPendingRevert(value);
       }, []);
       const clearSnapshot = React.useCallback(() => {
         pendingRevertRef.current = null;
+        revertBaselineRef.current = null;
+        revertBaselineSeenRef.current = false;
+        setRevertBaseline(null);
         setPendingRevert(null);
       }, []);
 
@@ -688,18 +773,10 @@ window.__ModuleLoader__.load({
           try {
             abortRef.current?.abort();
           } catch (_ignored) {}
-          try {
-            if (morphTimerRef.current !== null) clearTimeout(morphTimerRef.current);
-          } catch (_ignored) {}
-          try {
-            if (timerRef.current !== null) clearTimeout(timerRef.current);
-          } catch (_ignored) {}
-          try {
-            if (revertedTimerRef.current !== null) clearTimeout(revertedTimerRef.current);
-          } catch (_ignored) {}
-          try {
-            if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
-          } catch (_ignored) {}
+          clearTimer(morphTimerRef);
+          clearTimer(timerRef);
+          clearTimer(revertedTimerRef);
+          clearTimer(watchdogRef);
           // Release the synchronous single-flight latch too: the whole point of
           // dropping the entry is to leave no state that would refuse a press
           // if this component is ever remounted.
@@ -772,14 +849,45 @@ window.__ModuleLoader__.load({
         note('pending revert cancelled: the draft was submitted');
       }, [submitInFlight, draft, attachmentCount, clearSnapshot]);
 
+      /**
+       * Editing the enhanced prompt makes its undo stale.
+       *
+       * The snapshot was armed right after the enhancement wrote `baseline`
+       * into the composer. While the composer still holds that exact text the
+       * undo is valid; the moment a human edits it (adds, deletes or changes
+       * any character) the arrow no longer describes an undo of anything the
+       * composer contains, so the snapshot is dropped and the button returns to
+       * idle.
+       *
+       * The FIRST observation of the baseline is recorded in a ref without
+       * touching state: a composer that has not yet re-rendered the write must
+       * not be mistaken for a user edit. Only a later mismatch — the draft was
+       * seen holding the baseline and then moved away from it — clears.
+       *
+       * A submit in flight is left to the submit effect below, which owns that
+       * transition and also notices released attachments.
+       */
+      React.useEffect(() => {
+        if (pendingRevertRef.current === null) return;
+        const baseline = revertBaselineRef.current;
+        if (typeof baseline !== 'string') return;
+        if (submitInFlight) return;
+        if (draft === baseline) {
+          revertBaselineSeenRef.current = true;
+          return;
+        }
+        if (!revertBaselineSeenRef.current) return;
+        clearSnapshot();
+        setReverted(false);
+        note('pending revert cancelled: the enhanced prompt was edited');
+      }, [draft, submitInFlight, clearSnapshot]);
+
       const showError = React.useCallback((message) => {
         setError(message);
-        try {
-          if (timerRef.current !== null) clearTimeout(timerRef.current);
-          timerRef.current = setTimeout(() => {
-            if (mountedRef.current) setError(null);
-          }, 5000);
-        } catch (_ignored) {}
+        clearTimer(timerRef);
+        timerRef.current = setTimeout(() => {
+          if (mountedRef.current) setError(null);
+        }, 5000);
       }, []);
 
       const trimmed = typeof draft === 'string' ? draft.trim() : '';
@@ -794,7 +902,20 @@ window.__ModuleLoader__.load({
        * the user with no way back.
        */
       const hasSnapshot = pendingRevert !== null;
-      const state = busy ? (morphing ? 'morphing' : 'busy') : hasSnapshot ? 'done' : 'idle';
+      /**
+       * Whether the enhanced prompt is still exactly what the enhancement
+       * wrote. While it is, the snapshot is a truthful undo; the moment the
+       * draft differs from the baseline the arrow must not be offered and a
+       * press must restore nothing.
+       *
+       * `revertBaseline === null` means the snapshot was armed without a
+       * baseline (defensive: a writer that did not report its text), in which
+       * case the old behaviour is kept rather than inventing a stale state.
+       */
+      const revertIsLive =
+        pendingRevert !== null &&
+        (revertBaseline === null || typeof draft !== 'string' || draft === revertBaseline);
+      const state = busy ? (morphing ? 'morphing' : 'busy') : hasSnapshot && revertIsLive ? 'done' : 'idle';
 
       /**
        * A `done` button is actionable, and a `done` button is never inert.
@@ -811,8 +932,8 @@ window.__ModuleLoader__.load({
        * If a write still fails at press time, `onRevert` surfaces an error
        * notice — a visible reaction, never a silent no-op.
        */
-      const canRevert = hasSnapshot && !busy;
-      const disabled = hasSnapshot
+      const canRevert = hasSnapshot && revertIsLive && !busy;
+      const disabled = hasSnapshot && revertIsLive
         ? !canRevert
         : !readCapable || !writeCapable || busy || trimmed === '';
 
@@ -828,6 +949,15 @@ window.__ModuleLoader__.load({
       const onRevert = React.useCallback(() => {
         const target = pendingRevertRef.current;
         if (target === null) return;
+        // An edited enhanced prompt cannot be undone: the snapshot only
+        // describes a draft that no longer exists in the composer. Drop it and
+        // restore NOTHING.
+        const baseline = revertBaselineRef.current;
+        if (typeof baseline === 'string' && draftRef.current !== baseline) {
+          clearSnapshot();
+          setReverted(false);
+          return;
+        }
         const used = writeDraft(actions, target);
         if (used === null) {
           // Keep the snapshot: the user can try again once a writer exists.
@@ -841,12 +971,10 @@ window.__ModuleLoader__.load({
         lastRevertRef.current = { at: Date.now(), text: target };
         setReverted(true);
         note('draft reverted via "' + used + '"');
-        try {
-          if (revertedTimerRef.current !== null) clearTimeout(revertedTimerRef.current);
-          revertedTimerRef.current = setTimeout(() => {
-            if (mountedRef.current) setReverted(false);
-          }, 2200);
-        } catch (_ignored) {}
+        clearTimer(revertedTimerRef);
+        revertedTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setReverted(false);
+        }, 2200);
       }, [actions, clearSnapshot, showError, t]);
 
       const onClick = React.useCallback(
@@ -859,8 +987,19 @@ window.__ModuleLoader__.load({
           // REF here, never a render-time value: a press can land in the same
           // tick as the write, and the ref is the only synchronous truth.
           if (pendingRevertRef.current !== null && !busy) {
-            onRevert();
-            return;
+            // The snapshot is only a truthful undo while the composer still
+            // holds exactly the enhanced text. If a manual edit slipped in
+            // before React's effect could observe it, the arrow is stale:
+            // drop the snapshot and fall through — the button is an idle
+            // "enhance" again, and a press on it starts a fresh enhancement.
+            const baseline = revertBaselineRef.current;
+            if (typeof baseline === 'string' && draftRef.current !== baseline) {
+              clearSnapshot();
+              setReverted(false);
+            } else {
+              onRevert();
+              return;
+            }
           }
           // A second press inside the guard window with the restored text still
           // untouched belongs to the same "undo" gesture: the revert was already
@@ -885,12 +1024,10 @@ window.__ModuleLoader__.load({
           setMorphing(true);
           setBusy(true);
           setError(null);
-          try {
-            if (morphTimerRef.current !== null) clearTimeout(morphTimerRef.current);
-            morphTimerRef.current = setTimeout(() => {
-              if (mountedRef.current) setMorphing(false);
-            }, MORPH_MS);
-          } catch (_ignored) {}
+          clearTimer(morphTimerRef);
+          morphTimerRef.current = setTimeout(() => {
+            if (mountedRef.current) setMorphing(false);
+          }, MORPH_MS);
 
           /**
            * Settle THIS request and only this one.
@@ -909,15 +1046,8 @@ window.__ModuleLoader__.load({
             if (!isCurrent()) return;
             requestingRef.current = false;
             if (sessionId !== '') inFlight.delete(sessionId);
-            try {
-              if (morphTimerRef.current !== null) clearTimeout(morphTimerRef.current);
-            } catch (_ignored) {}
-            try {
-              if (watchdogRef.current !== null) {
-                clearTimeout(watchdogRef.current);
-                watchdogRef.current = null;
-              }
-            } catch (_ignored) {}
+            clearTimer(morphTimerRef);
+            clearTimer(watchdogRef);
             if (mountedRef.current) {
               setMorphing(false);
               setBusy(false);
@@ -928,26 +1058,28 @@ window.__ModuleLoader__.load({
           // settles the UI through `finish()` itself rather than relying on
           // the abort being honoured — a transport that ignores `signal` would
           // otherwise leave the glyph spinning even after the notice appeared.
-          try {
-            if (watchdogRef.current !== null) clearTimeout(watchdogRef.current);
-            watchdogRef.current = setTimeout(() => {
-              watchdogRef.current = null;
-              if (!isCurrent()) return;
-              try {
-                controller?.abort();
-              } catch (_ignored) {}
-              finish();
-              if (!mountedRef.current) return;
-              showError(t('error.network'));
-            }, REQUEST_WATCHDOG_MS);
-          } catch (_ignored) {}
+          clearTimer(watchdogRef);
+          watchdogRef.current = setTimeout(() => {
+            watchdogRef.current = null;
+            if (!isCurrent()) return;
+            try {
+              controller?.abort();
+            } catch (_ignored) {}
+            finish();
+            if (!mountedRef.current) return;
+            showError(t('error.network'));
+          }, REQUEST_WATCHDOG_MS);
 
           let pending;
           try {
             pending = fetch(ENDPOINT, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ text: draft, locale: activeLocale(NS) }),
+              // `sessionId` is sent ALWAYS, never conditionally: the slot hands
+              // '' when it has none and the Host reads empty as "no context",
+              // so a conditional could only add a branch that disagrees with
+              // the composer this button is actually sitting in.
+              body: JSON.stringify({ text: draft, locale: activeLocale(NS), sessionId }),
               signal: controller?.signal,
             });
           } catch (error) {
@@ -981,7 +1113,12 @@ window.__ModuleLoader__.load({
                   // is the draft captured when THIS enhancement was pressed.
                   // Stored only after the write succeeded, so a failed write
                   // cannot arm a revert that would paste back text nobody saw.
-                  armSnapshot(previous);
+                  // The BASELINE is what the composer will actually HOLD after
+                  // the write — the composer strips reference placeholders, so
+                  // comparing against the raw prompt would report an untouched
+                  // draft as edited. Undo stays valid only while the composer
+                  // still holds exactly this text.
+                  armSnapshot(previous, composerReadback(body.prompt));
                   note('draft replaced via "' + used + '"');
                 }
                 return;
@@ -1067,12 +1204,39 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The three conversation-context modes the Host accepts, in the order the
+     * picker lists them.
+     */
+    const CONTEXT_MODES = ['off', 'turns', 'userOnly'];
+    /** The turn counts the picker offers; the Host accepts 1..20 and nothing else. */
+    const CONTEXT_TURN_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+
+    /** A stored context mode, or null when the value is not one of the three. */
+    function parseContextMode(value) {
+      return CONTEXT_MODES.indexOf(value) >= 0 ? value : null;
+    }
+
+    /**
+     * A stored turn count, or null when the value is not an integer in 1..20.
+     *
+     * A numeric string is accepted on READ only, so a Host that serialises the
+     * field as text still displays what it stored. Every value this module
+     * WRITES is a number: the count can only come from the picker or from this
+     * function.
+     */
+    function parseContextTurns(value) {
+      const numeric = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+      return Number.isInteger(numeric) && numeric >= 1 && numeric <= 20 ? numeric : null;
+    }
+
+    /**
      * The plugin's own settings page (`settings.section`).
      *
-     * One field: the style keywords the rewrite should follow. The page reads
-     * on mount (so it always shows what is actually stored), edits a local
-     * draft, and saves explicitly — an autosave would fire a write on every
-     * keystroke of a text the user is still composing.
+     * Four fields: the style keywords the rewrite should follow, the model that
+     * runs it, and the conversation-context mode with its turn count. The page
+     * reads on mount (so it always shows what is actually stored), edits a
+     * local draft, and saves explicitly — an autosave would fire a write on
+     * every keystroke of a text the user is still composing.
      */
     function SettingsSection(props) {
       const safe = props !== null && typeof props === 'object' ? props : {};
@@ -1084,14 +1248,31 @@ window.__ModuleLoader__.load({
       const [text, setText] = React.useState('');
       const [saved, setSaved] = React.useState('');
       /**
-       * The enhancement-model setting, kept as its own state pair beside the
-       * keywords. `model` is the value being edited, `modelSaved` what is on
-       * disk; the two are separate so the save button can tell whether THIS
-       * setting changed, and so neither setting's edit can mark the other
-       * dirty. '' means "follow the agent's current model".
+       * The other three settings, each as its own (value, saved) pair so an edit
+       * to one never marks another dirty and Save can tell which changed.
+       *
+       * `model`: '' means "follow the agent's current model".
+       * `contextMode` / `contextTurns`: the defaults are the product decision
+       * that context reading is ON — `turns` + 3 — so a stored document that
+       * predates these fields reads as "on", never as "off".
+       *
+       * `adopt` writes ALL THREE at once from one payload; it is the only way
+       * they are ever replaced, so a load and a save echo cannot drift apart.
+       * Each field falls back to its own stored/edited value when the payload
+       * omits it (a Host that predates the field).
        */
-      const [model, setModel] = React.useState('');
-      const [modelSaved, setModelSaved] = React.useState('');
+      const [fields, setFields] = React.useState({ model: '', contextMode: 'turns', contextTurns: 3 });
+      const [fieldsSaved, setFieldsSaved] = React.useState({ model: '', contextMode: 'turns', contextTurns: 3 });
+      const adopt = React.useCallback((body, previous) => {
+        const base = previous || { model: '', contextMode: 'turns', contextTurns: 3 };
+        const next = {
+          model: typeof body.model === 'string' ? body.model : base.model,
+          contextMode: parseContextMode(body.contextMode) ?? base.contextMode,
+          contextTurns: parseContextTurns(body.contextTurns) ?? base.contextTurns,
+        };
+        setFields(next);
+        setFieldsSaved(next);
+      }, []);
       /** The account's catalog, read live. Never cached to disk. */
       const [modelGroups, setModelGroups] = React.useState([]);
       const [modelsState, setModelsState] = React.useState('loading');
@@ -1119,71 +1300,50 @@ window.__ModuleLoader__.load({
         mountedRef.current = true;
         return () => {
           mountedRef.current = false;
-          try {
-            if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
-          } catch (_ignored) {}
+          clearTimer(savedTimerRef);
         };
       }, []);
 
-      // Load what is stored, so reopening the page echoes the saved value.
+      // Load what is stored, so reopening the page echoes the saved value, and
+      // the account's live model catalog beside it. Read on every mount: this
+      // plugin never keeps its own copy of either.
       React.useEffect(() => {
         let cancelled = false;
+        const alive = () => !cancelled && mountedRef.current;
         loadedRef.current = false;
         setStatus('loading');
         (async () => {
-          try {
-            const response = await fetch(SETTINGS_ENDPOINT, { method: 'GET' });
-            const body = await response.json().catch(() => null);
-            if (cancelled || !mountedRef.current) return;
-            const ok = response.ok === true && body !== null && typeof body === 'object' && Array.isArray(body.keywords);
-            if (!ok) throw new Error('the settings service did not return a keyword list');
-            const joined = body.keywords.join('\n');
-            loadedRef.current = true;
-            setText(joined);
-            setSaved(joined);
-            // The model choice is its own field; a document written before it
-            // existed simply reads as ''.
-            const chosen = typeof body.model === 'string' ? body.model : '';
-            setModel(chosen);
-            setModelSaved(chosen);
-            setStatus('ready');
-          } catch (error) {
-            if (cancelled || !mountedRef.current) return;
-            warn('settings load failed', error);
+          const stored = await readJson(SETTINGS_ENDPOINT);
+          if (!alive()) return;
+          if (stored === null || !Array.isArray(stored.keywords)) {
+            warn('settings load failed', stored);
             setStatus('load-failed');
+            return;
           }
+          const joined = stored.keywords.join('\n');
+          loadedRef.current = true;
+          setText(joined);
+          setSaved(joined);
+          // A document written before a field existed reads as that field's
+          // default; an out-of-range or unknown value cannot be shown honestly
+          // by the 1..20 picker, so it reads as the default too.
+          adopt(stored);
+          setStatus('ready');
         })();
-        return () => {
-          cancelled = true;
-        };
-      }, [attempt]);
-
-      // Load the account's model catalog. Read from the Host every time the
-      // page opens — this plugin never keeps its own list, so the picker is
-      // always exactly what the account can run right now.
-      React.useEffect(() => {
-        let cancelled = false;
         (async () => {
-          try {
-            const response = await fetch(MODELS_ENDPOINT, { method: 'GET' });
-            const body = await response.json().catch(() => null);
-            if (cancelled || !mountedRef.current) return;
-            if (response.ok === true && body !== null && Array.isArray(body.groups)) {
-              setModelGroups(body.groups);
-              setModelsState('ready');
-            } else {
-              setModelsState('unavailable');
-            }
-          } catch (error) {
-            if (cancelled || !mountedRef.current) return;
-            warn('model catalog load failed', error);
+          const catalog = await readJson(MODELS_ENDPOINT);
+          if (!alive()) return;
+          if (catalog === null || !Array.isArray(catalog.groups)) {
             setModelsState('unavailable');
+            return;
           }
+          setModelGroups(catalog.groups);
+          setModelsState('ready');
         })();
         return () => {
           cancelled = true;
         };
-      }, [attempt]);
+      }, [attempt, adopt]);
 
       const parse = (value) =>
         String(value)
@@ -1202,8 +1362,11 @@ window.__ModuleLoader__.load({
       // compared against its own saved value: editing one never marks the
       // other changed.
       const keywordsDirty = canonical(text) !== canonical(saved);
-      const modelDirty = model !== modelSaved;
-      const dirty = keywordsDirty || modelDirty;
+      const settingsDirty =
+        fields.model !== fieldsSaved.model ||
+        fields.contextMode !== fieldsSaved.contextMode ||
+        fields.contextTurns !== fieldsSaved.contextTurns;
+      const dirty = keywordsDirty || settingsDirty;
 
       const onSave = React.useCallback(() => {
         // Guard on a ref, not on `busy`: three clicks in one tick all read the
@@ -1223,7 +1386,11 @@ window.__ModuleLoader__.load({
             const response = await fetch(SETTINGS_ENDPOINT, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ keywords: parse(text), model }),
+              // EVERY setting travels on every save, not only the changed one.
+              // The page holds all four values, so this is what makes a save
+              // unable to leave a sibling field behind whatever the user last
+              // touched; the echoed response is what re-syncs the controls.
+              body: JSON.stringify({ keywords: parse(text), ...fields }),
             });
             const body = await response.json().catch(() => null);
             if (!mountedRef.current) return;
@@ -1233,20 +1400,17 @@ window.__ModuleLoader__.load({
               const joined = body.keywords.join('\n');
               setText(joined);
               setSaved(joined);
-              // The server echoes the model route it stored; adopting it keeps
-              // the control showing exactly what the next enhancement will use.
-              const storedModel = typeof body.model === 'string' ? body.model : model;
-              setModel(storedModel);
-              setModelSaved(storedModel);
+              // Echo the SERVER's stored values: trimming and de-duplication
+              // happen there, so adopting them keeps every control showing
+              // exactly what the next enhancement will use.
+              adopt(body, fields);
               setStatus('saved');
               // Clear the badge after a moment; a permanent "Saved" label reads
               // as a stuck state the next time the page is looked at.
-              try {
-                if (savedTimerRef.current !== null) clearTimeout(savedTimerRef.current);
-                savedTimerRef.current = setTimeout(() => {
-                  if (mountedRef.current) setStatus((current) => (current === 'saved' ? 'ready' : current));
-                }, 2000);
-              } catch (_ignored) {}
+              clearTimer(savedTimerRef);
+              savedTimerRef.current = setTimeout(() => {
+                if (mountedRef.current) setStatus((current) => (current === 'saved' ? 'ready' : current));
+              }, 2000);
             } else {
               // Carry the server's own reason into the badge instead of a flat
               // "save failed": a rejected save told the user nothing about WHY,
@@ -1272,7 +1436,8 @@ window.__ModuleLoader__.load({
         // this closure, so omitting it froze the request at the model value the
         // component had when Save was first created — a model-only change was
         // then sent as whatever was selected at mount time (usually "").
-      }, [text, model]);
+        // The context pair is in it for exactly the same reason.
+      }, [text, fields, adopt]);
 
       const onClear = React.useCallback(() => {
         setText('');
@@ -1333,8 +1498,8 @@ window.__ModuleLoader__.load({
        * SHOWN. `<select value>` with no matching `<option>` silently falls back
        * to the first option, so a saved `provider::model` whose provider is
        * temporarily unlisted (adapter not loaded, model retired, sign-in
-       * changed) painted the control as "follow the agent" while
-       * `modelSaved` still held the real value. The UI then disagreed with
+       * changed) painted the control as "follow the agent" while the stored
+       * value still held the real choice. The UI then disagreed with
        * what is stored, and the first edit to either setting persisted the
        * WRONG model — the displayed default instead of the saved choice.
        *
@@ -1342,18 +1507,18 @@ window.__ModuleLoader__.load({
        * control keeps showing the truth without pretending the entry is
        * selectable from the catalog.
        */
-      let modelInCatalog = model === '';
+      let modelInCatalog = fields.model === '';
       for (let gi = 0; gi < modelGroups.length && !modelInCatalog; gi += 1) {
         const group = modelGroups[gi];
         const entries = group !== null && typeof group === 'object' && Array.isArray(group.models) ? group.models : [];
         for (let mi = 0; mi < entries.length; mi += 1) {
-          if (String(group.provider) + '::' + String(entries[mi].id) === model) {
+          if (String(group.provider) + '::' + String(entries[mi].id) === fields.model) {
             modelInCatalog = true;
             break;
           }
         }
       }
-      const showRetainedModel = model !== '' && !modelInCatalog;
+      const showRetainedModel = fields.model !== '' && !modelInCatalog;
 
       return h(
         'div',
@@ -1386,16 +1551,17 @@ window.__ModuleLoader__.load({
           {
             id: 'dpe-model',
             className: 'dpe-section-input dpe-section-select',
-            value: model,
+            value: fields.model,
             disabled: busy || status === 'loading' || loadFailed || modelsState === 'loading',
             onChange: (event) => {
-              setModel(event.target.value);
+              const value = event.target.value;
+              setFields((current) => ({ ...current, model: value }));
               if (status === 'saved' || status === 'save-failed') setStatus('ready');
             },
           },
           h('option', { value: '' }, t('settings.modelDefault')),
           showRetainedModel
-            ? h('option', { value: model }, model + ' · ' + t('settings.modelUnavailable'))
+            ? h('option', { value: fields.model }, fields.model + ' · ' + t('settings.modelUnavailable'))
             : null,
           modelGroups.flatMap((group) =>
             group.models.map((entry) =>
@@ -1412,6 +1578,48 @@ window.__ModuleLoader__.load({
           { className: 'dpe-section-hint' },
           modelsState === 'unavailable' ? t('settings.modelUnavailable') + ' — ' + t('settings.modelHint') : t('settings.modelHint')
         ),
+        // The conversation-context picker: the same row shape as the model
+        // picker above it (label, control, hint), so the two read as one field
+        // group. Its own value, its own saved twin, its own hint.
+        h('label', { className: 'dpe-section-label', htmlFor: 'dpe-context-mode' }, t('settings.contextLabel')),
+        h(
+          'select',
+          {
+            id: 'dpe-context-mode',
+            className: 'dpe-section-input dpe-section-select',
+            value: fields.contextMode,
+            disabled: busy || status === 'loading' || loadFailed,
+            onChange: (event) => {
+              const value = event.target.value;
+              setFields((current) => ({ ...current, contextMode: value }));
+              if (status === 'saved' || status === 'save-failed') setStatus('ready');
+            },
+          },
+          h('option', { value: 'off' }, t('settings.contextOff')),
+          h('option', { value: 'turns' }, t('settings.contextTurns')),
+          h('option', { value: 'userOnly' }, t('settings.contextUserOnly'))
+        ),
+        h('p', { className: 'dpe-section-hint' }, t('settings.contextHint')),
+        h('label', { className: 'dpe-section-label', htmlFor: 'dpe-context-turns' }, t('settings.contextCountLabel')),
+        h(
+          'select',
+          {
+            id: 'dpe-context-turns',
+            className: 'dpe-section-input dpe-section-select',
+            value: fields.contextTurns,
+            // `off` is the ONLY thing that disables the count, and it does so
+            // through the real attribute: the muted look then comes from
+            // .dpe-section-input:disabled and cannot drift from the behaviour.
+            disabled: busy || status === 'loading' || loadFailed || fields.contextMode === 'off',
+            onChange: (event) => {
+              const value = Number(event.target.value);
+              setFields((current) => ({ ...current, contextTurns: value }));
+              if (status === 'saved' || status === 'save-failed') setStatus('ready');
+            },
+          },
+          CONTEXT_TURN_OPTIONS.map((count) => h('option', { key: count, value: count }, String(count)))
+        ),
+        h('p', { className: 'dpe-section-hint' }, t('settings.contextCountHint')),
         h(
           'div',
           { className: 'dpe-section-actions' },
