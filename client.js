@@ -623,7 +623,11 @@ window.__ModuleLoader__.load({
       ) {
         const token = origin.command.token;
         const spelling = token.trimEnd();
-        if (spelling !== '' && !text.startsWith(spelling)) text = token + text;
+        if (spelling !== '' && !text.startsWith(token)) {
+          // Keep the chip's token AND its argument separator at the head, so
+          // the restored chip reads exactly as it did before.
+          text = token + (text.startsWith(spelling) ? text.slice(spelling.length) : text);
+        }
         command = { token };
       }
       const entries = [];
@@ -1984,9 +1988,8 @@ window.__ModuleLoader__.load({
          * `InputState` exposes only the visible text and `occurrences`; quotes
          * live on `SessionInput.draftSnapshot` alone, which is why this read
          * exists. It returns null whenever the service or the session binding
-         * is unavailable (or the snapshot does not describe the text the
-         * composer shows), and the button then falls back to the
-         * InputState-derived document.
+         * is unavailable, and the button then falls back to the
+         * InputState-derived document (references only).
          */
         let readHostDraft = null;
         try {
