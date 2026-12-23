@@ -478,36 +478,264 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Whether `value` has the shape of the composer's own semantic draft
+     * (`DraftSnapshot`): text plus the reference chips anchored in it. Quotes
+     * and the leading command token are optional members of that shape.
+     */
+    function isDraftDocument(value) {
+      return (
+        value !== null &&
+        typeof value === 'object' &&
+        typeof value.text === 'string' &&
+        Array.isArray(value.references)
+      );
+    }
+
+    /**
+     * The semantic draft behind an InputState: the visible text plus the
+     * reference chips (`occurrences`). InputState carries no quotes, so this is
+     * only the fallback for when the host facade cannot be read.
+     */
+    function draftDocumentFromState(state, text) {
+      const snapshot = state !== null && typeof state === 'object' ? state : {};
+      const list = Array.isArray(snapshot.occurrences) ? snapshot.occurrences : [];
+      const references = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const occurrence = list[i];
+        if (occurrence === null || typeof occurrence !== 'object') continue;
+        if (typeof occurrence.clipboardText !== 'string') continue;
+        references.push({
+          source: occurrence.source,
+          ref: occurrence.ref,
+          offset: occurrence.offset,
+          length: occurrence.length,
+          label: occurrence.label,
+          clipboardText: occurrence.clipboardText,
+          ...(occurrence.appearance === undefined ? {} : { appearance: occurrence.appearance }),
+          ...(occurrence.invalid === undefined ? {} : { invalid: occurrence.invalid }),
+        });
+      }
+      return { text: typeof text === 'string' ? text : draftOf(state), references };
+    }
+
+    /**
+     * Does this draft hold inline atoms — reference chips, quotes, a claimed
+     * command — that a plain-string write would remove?
+     *
+     * `setDraft(string)` is verified to clear the whole editor root and rebuild
+     * only text paragraphs, which is exactly why handing it the enhanced text
+     * used to drop every file chip and quote. A draft WITH atoms must therefore
+     * be written as a structured document; without any, the plain string write
+     * is kept byte for byte as before.
+     */
+    function hasInlineAtoms(document) {
+      return (
+        (Array.isArray(document.references) && document.references.length > 0) ||
+        (Array.isArray(document.quotes) && document.quotes.length > 0) ||
+        (document.command !== undefined && document.command !== null)
+      );
+    }
+
+    /**
+     * The argument handed to `setDraft`: a structured document only when it
+     * carries atoms (the host restores those with `restoreDraft`); otherwise
+     * its plain text, which leaves the no-atom behaviour unchanged.
+     */
+    function draftWriteArgument(document) {
+      if (document === null || typeof document !== 'object') return document;
+      if (hasInlineAtoms(document)) return document;
+      return typeof document.text === 'string' ? document.text : document;
+    }
+
+    /**
      * WRITE: replace the whole draft, using the first callable writer.
      * `setDraft` is the verified member; it lands the caret at the end, which
      * is exactly the restored caret position we want.
+     *
+     * A structured document is only ever handed to `setDraft`: the remaining
+     * candidate writers take plain text and would drop the atoms again, so
+     * they are skipped for it (the caller keeps its snapshot and reports an
+     * error rather than damaging the draft).
      */
-    function writeDraft(actions, text) {
+    function writeDraft(actions, target) {
       if (actions === null || typeof actions !== 'object') return null;
+      const argument = draftWriteArgument(target);
+      const structured = argument !== null && typeof argument === 'object';
       const candidates = ['setDraft', 'replaceText', 'setText', 'updateText', 'setValue'];
       for (let i = 0; i < candidates.length; i += 1) {
         const name = candidates[i];
+        if (structured && name !== 'setDraft') continue;
         const writer = actions[name];
         if (typeof writer !== 'function') continue;
         try {
-          writer.call(actions, text);
+          writer.call(actions, argument);
           return name;
         } catch (error) {
           warn('draft writer "' + name + '" threw', error);
         }
       }
+      if (structured) return null;
       const ins = actions.insertText;
       const capture = actions.captureInsertion;
       if (typeof ins === 'function' && typeof capture === 'function') {
         try {
           const span = capture.call(actions);
-          ins.call(actions, text, span);
+          ins.call(actions, argument, span);
           return 'insertText';
         } catch (error) {
           warn('draft writer "insertText" threw', error);
         }
       }
       return null;
+    }
+
+    /**
+     * Build the structured draft that replaces `origin` with `prompt` while
+     * keeping every inline atom the composer held.
+     *
+     * A setDraft(string) write rebuilds text paragraphs only and deletes the
+     * chips; the host restores structured documents with `restoreDraft` from
+     * `{ text, references, quotes, command }`. So the enhanced text must be
+     * expressed in that shape, with each atom re-anchored inside it:
+     *
+     *  - An atom the rewriter kept (its exact clipboard spelling — the
+     *    `@"path"` mention or the quoted block — still appears in the text) is
+     *    placed at the first unused occurrence of that spelling, in the
+     *    original atom order.
+     *  - An atom the rewriter dropped is appended at the end: a reference
+     *    after a space, a quote on a new line. It is never omitted.
+     *  - A claimed command is rebuilt only while the text still opens with its
+     *    token, so the token is kept at the head when the rewriter dropped it.
+     *
+     * Returns `{ document, baseline }`: the payload for `setDraft`, and the
+     * text the composer will hold after the write (compared against the live
+     * draft to decide whether a revert is still truthful).
+     */
+    function composeEnhancedDraft(origin, prompt) {
+      const raw = typeof prompt === 'string' ? prompt : '';
+      let text = composerReadback(raw);
+      let command;
+      if (
+        origin.command !== null &&
+        typeof origin.command === 'object' &&
+        typeof origin.command.token === 'string' &&
+        origin.command.token !== ''
+      ) {
+        const token = origin.command.token;
+        const spelling = token.trimEnd();
+        if (spelling !== '' && !text.startsWith(spelling)) text = token + text;
+        command = { token };
+      }
+      const entries = [];
+      const references = Array.isArray(origin.references) ? origin.references : [];
+      for (let i = 0; i < references.length; i += 1) {
+        const reference = references[i];
+        if (reference === null || typeof reference !== 'object') continue;
+        const snippet = origin.text.slice(reference.offset, reference.offset + reference.length);
+        if (snippet === '') continue;
+        entries.push({ kind: 'reference', data: reference, offset: reference.offset, snippet });
+      }
+      const quotes = Array.isArray(origin.quotes) ? origin.quotes : [];
+      for (let i = 0; i < quotes.length; i += 1) {
+        const quote = quotes[i];
+        if (quote === null || typeof quote !== 'object' || typeof quote.text !== 'string') continue;
+        const snippet = origin.text.slice(quote.offset, quote.offset + quote.length);
+        if (snippet === '') continue;
+        entries.push({ kind: 'quote', data: quote, offset: quote.offset, snippet });
+      }
+      entries.sort((a, b) => a.offset - b.offset);
+      const placed = [];
+      const dropped = [];
+      let from = 0;
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        const at = text.indexOf(entry.snippet, from);
+        if (at === -1) {
+          dropped.push(entry);
+          continue;
+        }
+        placed.push({ kind: entry.kind, data: entry.data, offset: at, length: entry.snippet.length });
+        from = at + entry.snippet.length;
+      }
+      for (let i = 0; i < dropped.length; i += 1) {
+        const entry = dropped[i];
+        let separator = '';
+        if (text.length > 0) {
+          if (entry.kind === 'quote') separator = text.endsWith('\n') ? '' : '\n';
+          else separator = /\s$/.test(text) ? '' : ' ';
+        }
+        const offset = text.length + separator.length;
+        text += separator + entry.snippet;
+        placed.push({ kind: entry.kind, data: entry.data, offset, length: entry.snippet.length });
+      }
+      placed.sort((a, b) => a.offset - b.offset);
+      const nextReferences = [];
+      const nextQuotes = [];
+      for (let i = 0; i < placed.length; i += 1) {
+        const item = placed[i];
+        if (item.kind === 'quote') {
+          nextQuotes.push({
+            offset: item.offset,
+            length: item.length,
+            text: item.data.text,
+            ...(item.data.summary === undefined ? {} : { summary: item.data.summary }),
+          });
+          continue;
+        }
+        const reference = item.data;
+        nextReferences.push({
+          source: reference.source,
+          ref: reference.ref,
+          offset: item.offset,
+          length: item.length,
+          label: reference.label,
+          clipboardText: reference.clipboardText,
+          ...(reference.appearance === undefined ? {} : { appearance: reference.appearance }),
+          ...(reference.invalid === undefined ? {} : { invalid: reference.invalid }),
+        });
+      }
+      const document = {
+        text,
+        references: nextReferences,
+        ...(nextQuotes.length === 0 ? {} : { quotes: nextQuotes }),
+        ...(command === undefined ? {} : { command }),
+      };
+      return { document, baseline: text };
+    }
+
+    /** A plain, owned copy of a semantic draft (no host-cached object is kept). */
+    function cloneDraftDocument(document) {
+      const source = document !== null && typeof document === 'object' ? document : {};
+      const references = [];
+      const list = Array.isArray(source.references) ? source.references : [];
+      for (let i = 0; i < list.length; i += 1) {
+        const reference = list[i];
+        if (reference === null || typeof reference !== 'object') continue;
+        references.push({
+          source: reference.source,
+          ref: reference.ref,
+          offset: reference.offset,
+          length: reference.length,
+          label: reference.label,
+          clipboardText: reference.clipboardText,
+          ...(reference.appearance === undefined ? {} : { appearance: reference.appearance }),
+          ...(reference.invalid === undefined ? {} : { invalid: reference.invalid }),
+        });
+      }
+      const copy = { text: typeof source.text === 'string' ? source.text : '', references };
+      if (Array.isArray(source.quotes) && source.quotes.length > 0) {
+        copy.quotes = source.quotes
+          .filter((quote) => quote !== null && typeof quote === 'object')
+          .map((quote) => ({ ...quote }));
+      }
+      if (
+        source.command !== null &&
+        typeof source.command === 'object' &&
+        typeof source.command.token === 'string'
+      ) {
+        copy.command = { token: source.command.token };
+      }
+      return copy;
     }
 
     /**
@@ -646,6 +874,9 @@ window.__ModuleLoader__.load({
       }
 
       const draft = draftOf(snapshot);
+      /** The same snapshot, readable from event handlers that must not close over a render. */
+      const snapshotRef = React.useRef(undefined);
+      snapshotRef.current = snapshot;
       const readCapable = typeof useInput === 'function';
       const actions = safe.inputActions;
       const writeCapable =
@@ -654,6 +885,13 @@ window.__ModuleLoader__.load({
         ['setDraft', 'replaceText', 'setText', 'updateText', 'setValue'].some(
           (name) => typeof actions[name] === 'function'
         );
+      /**
+       * Reads the host's own semantic draft for this session — including the
+       * quotes InputState does not carry. Supplied by `apply` from the public
+       * conversation service; absent in stand-ins that have no such service,
+       * where the InputState-derived document (references only) is used.
+       */
+      const readHostDraft = typeof safe.readHostDraft === 'function' ? safe.readHostDraft : null;
 
       const sessionId = typeof safe.sessionId === 'string' ? safe.sessionId : '';
       const [busy, setBusy] = React.useState(false);
@@ -681,6 +919,29 @@ window.__ModuleLoader__.load({
        */
       const [pendingRevert, setPendingRevert] = React.useState(null);
       const pendingRevertRef = React.useRef(null);
+      /**
+       * The semantic draft captured when an enhancement was pressed: its text
+       * plus every inline atom (reference chips, quotes, claimed command). The
+       * revert restores this document, so the chips come back with the text.
+       */
+      const captureOriginDraft = React.useCallback(() => {
+        let hostDocument = null;
+        if (readHostDraft !== null) {
+          try {
+            hostDocument = readHostDraft(sessionId);
+          } catch (error) {
+            warn('could not read the host draft snapshot', error);
+            hostDocument = null;
+          }
+        }
+        // Only trust the host snapshot when it describes the very text this
+        // press will send (and later compare the result against): a snapshot
+        // of some other revision would mix atoms from one draft into another.
+        if (!isDraftDocument(hostDocument) || hostDocument.text !== draftRef.current) {
+          hostDocument = draftDocumentFromState(snapshotRef.current, draftRef.current);
+        }
+        return cloneDraftDocument(hostDocument);
+      }, [readHostDraft, sessionId]);
       /**
        * The text the enhancement actually WROTE into the composer, and the
        * matching painted state. Undo is valid only while the composer still
@@ -958,6 +1219,9 @@ window.__ModuleLoader__.load({
           setReverted(false);
           return;
         }
+        // `target` is the whole semantic draft captured before the enhancement
+        // (text + reference chips + quotes + command), so the write is a
+        // structured one and the host rebuilds the chips with the text.
         const used = writeDraft(actions, target);
         if (used === null) {
           // Keep the snapshot: the user can try again once a writer exists.
@@ -968,7 +1232,7 @@ window.__ModuleLoader__.load({
         // Consume through the single writer, so the painted state and the
         // handler's truth change in the same step and cannot disagree.
         clearSnapshot();
-        lastRevertRef.current = { at: Date.now(), text: target };
+        lastRevertRef.current = { at: Date.now(), text: typeof target.text === 'string' ? target.text : '' };
         setReverted(true);
         note('draft reverted via "' + used + '"');
         clearTimer(revertedTimerRef);
@@ -1016,6 +1280,13 @@ window.__ModuleLoader__.load({
           // already true by the time the next click runs.
           if (requestingRef.current) return;
           requestingRef.current = true;
+
+          // Capture the complete semantic draft at the moment the press is
+          // admitted. This is the revert target AND the source of the inline
+          // atoms (reference chips, quotes, claimed command) that the enhanced
+          // write must carry over: both are read from here so a chip can never
+          // vanish between the request and the write.
+          const originDraft = captureOriginDraft();
 
           const controller = typeof AbortController === 'function' ? new AbortController() : null;
           abortRef.current = controller;
@@ -1103,8 +1374,13 @@ window.__ModuleLoader__.load({
               if (!mountedRef.current || !isCurrent()) return;
               const ok = body !== null && typeof body === 'object' && body.ok === true;
               if (response.ok === true && ok && typeof body.prompt === 'string' && body.prompt.trim() !== '') {
-                const previous = draft;
-                const used = writeDraft(actions, body.prompt);
+                // What the composer held when this enhancement was pressed,
+                // as a semantic draft: text plus every inline atom. `previous`
+                // is kept for the notice only; the revert is armed with the
+                // whole document so chips and quotes return with the text.
+                const previous = originDraft;
+                const composed = composeEnhancedDraft(previous, body.prompt);
+                const used = writeDraft(actions, composed.document);
                 if (used === null) {
                   warn('no draft writer accepted the enhanced prompt');
                   showError(t('error.generic'));
@@ -1118,7 +1394,7 @@ window.__ModuleLoader__.load({
                   // comparing against the raw prompt would report an untouched
                   // draft as edited. Undo stays valid only while the composer
                   // still holds exactly this text.
-                  armSnapshot(previous, composerReadback(body.prompt));
+                  armSnapshot(previous, composed.baseline);
                   note('draft replaced via "' + used + '"');
                 }
                 return;
@@ -1140,7 +1416,7 @@ window.__ModuleLoader__.load({
             })
             .then(finish, finish);
         },
-        [actions, armSnapshot, busy, draft, onRevert, sessionId, showError, t, trimmed]
+        [actions, armSnapshot, busy, captureOriginDraft, draft, onRevert, sessionId, showError, t, trimmed]
       );
 
       return h(
@@ -1701,6 +1977,55 @@ window.__ModuleLoader__.load({
 
         ctx.effect(installStyles, 'dsh-inkwell: styles');
 
+        /**
+         * Read the host's semantic draft (`{ text, references, quotes, command }`)
+         * for one session through the public `conversation.input` service.
+         *
+         * `InputState` exposes only the visible text and `occurrences`; quotes
+         * live on `SessionInput.draftSnapshot` alone, which is why this read
+         * exists. It returns null whenever the service or the session binding
+         * is unavailable (or the snapshot does not describe the text the
+         * composer shows), and the button then falls back to the
+         * InputState-derived document.
+         */
+        let readHostDraft = null;
+        try {
+          if (typeof ctx.get === 'function') {
+            readHostDraft = (sessionId) => {
+              try {
+                const sessions = ctx.get('sessions');
+                const conversation = ctx.get('conversation');
+                if (
+                  !sessions ||
+                  !conversation ||
+                  !conversation.input ||
+                  typeof conversation.input.for !== 'function' ||
+                  typeof sessions.binding !== 'function'
+                ) {
+                  return null;
+                }
+                const id = typeof sessionId === 'string' ? sessionId : '';
+                if (id === '') return null;
+                const binding = sessions.binding(id);
+                if (!binding || !binding.ctx) return null;
+                const input = conversation.input.for(binding.ctx);
+                const value = input ? input.draftSnapshot : undefined;
+                return value !== null &&
+                  typeof value === 'object' &&
+                  typeof value.text === 'string' &&
+                  Array.isArray(value.references)
+                  ? value
+                  : null;
+              } catch (error) {
+                warn('host draft snapshot unavailable', error);
+                return null;
+              }
+            };
+          }
+        } catch (error) {
+          warn('conversation services unavailable; draft atoms come from InputState only', error);
+        }
+
         ctx.slots.inject('conversation.input.right', () =>
           ctx.slots.register(
             {
@@ -1710,7 +2035,7 @@ window.__ModuleLoader__.load({
               // occupants (the WorkBuddy credit readout registers at 4) while
               // the whole row still renders before `conversation.input.model`.
               order: -20,
-              inject: () => ({ t }),
+              inject: () => ({ t, readHostDraft }),
             },
             (props) => h(Guard, null, h(PromptEnhancerButton, props))
           )

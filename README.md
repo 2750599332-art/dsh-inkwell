@@ -45,6 +45,8 @@ Point the Harness at the checkout directory, or add it as a bundle in your profi
 3. The draft is replaced with the enhanced prompt once the model responds.
 4. Click the revert arrow to go back to your original text — or just start editing the result and keep going. The arrow is only a truthful undo while the box still holds exactly what the enhancement wrote, so your first edit retires it.
 
+Files attached to the same draft keep their reference chips (and any quoted block keeps its quote) through both steps. When the enhanced text repeats the chip's `@"path"` mention the chip stays there; when the rewritten text does not carry the mention, the chip is appended after the enhanced prompt. A revert puts the original text, chips and quotes back where they were.
+
 The button is disabled while the composer is empty, and while an enhancement is already in flight. Every enhancement snapshots the draft as it stood immediately before *that* enhancement, so a revert after an edit-then-enhance cycle returns to the text the second enhancement replaced, not to the original.
 
 ## Settings

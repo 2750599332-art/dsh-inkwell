@@ -4,6 +4,25 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] — 2026-12-23
+
+### Fixed
+
+- **A file attached to the composer is no longer removed by an enhancement.**
+  Picking a non-image file puts a reference chip in the draft (the text holds
+  its `@"path"` mention); the enhancement used to write the returned prompt
+  through `setDraft` as a plain string. That host call clears the editor root
+  and rebuilds text paragraphs only, so the chip — and any quoted block in the
+  same draft — was dropped from the box, and the revert (which also wrote a
+  plain string) restored the words without the chip. The enhanced draft is now
+  written as the host's structured `DraftSnapshot` (`text`, `references`,
+  `quotes`, `command`) with every chip re-anchored inside the new text: at its
+  mention's position when the rewriter kept the mention, appended at the end
+  when it dropped it. Revert restores the captured structured draft, so the
+  chips and quotes return with the original text.
+- Drafts with no reference chip, quote or claimed command still go through the
+  same plain-string `setDraft` write as before.
+
 ## [1.1.0] — 2026-12-15
 
 ### Added
